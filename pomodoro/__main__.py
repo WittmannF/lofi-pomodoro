@@ -292,7 +292,7 @@ def music_player_loop(
 def start_key_listener(
     queues: list[queue.Queue],
     stop_event: threading.Event,
-) -> None:
+) -> threading.Thread:
     """
     Background thread reading a single keystroke.
 
@@ -306,14 +306,27 @@ def start_key_listener(
         import termios
         import tty
 
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
-        tty.setcbreak(fd)  # raw mode – no Enter needed
+        try:
+            fd = sys.stdin.fileno()
+            if not os.isatty(fd):
+                print("[!] Keyboard shortcuts require an interactive terminal.", file=sys.stderr)
+                return
+            old_attrs = termios.tcgetattr(fd)
+            tty.setcbreak(fd)  # cbreak mode – no Enter needed
+        except (AttributeError, OSError, ValueError, termios.error) as exc:
+            print(f"[!] Could not start keyboard listener: {exc}", file=sys.stderr)
+            return
+
         try:
             while not stop_event.is_set():
-                r, _, _ = select.select([sys.stdin], [], [], 0.1)
+                r, _, _ = select.select([fd], [], [], 0.1)
                 if r:
-                    ch = sys.stdin.read(1)
+                    # select() watches the OS descriptor, not Python's buffered
+                    # text stream. Read directly so queued keystrokes aren't stranded.
+                    raw = os.read(fd, 1)
+                    if not raw:
+                        break
+                    ch = raw.decode("ascii", errors="ignore")
                     if ch.lower() == "s":
                         for q in queues:
                             q.put("skip")
@@ -331,6 +344,8 @@ def start_key_listener(
                             q.put("quit")
                         stop_event.set()
                         break
+        except (OSError, ValueError, termios.error) as exc:
+            print(f"[!] Keyboard listener stopped: {exc}", file=sys.stderr)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
 
@@ -360,7 +375,9 @@ def start_key_listener(
             time.sleep(0.1)
 
     worker = _stdin_worker_windows if os.name == "nt" else _stdin_worker_posix
-    threading.Thread(target=worker, daemon=True).start()
+    listener = threading.Thread(target=worker, daemon=True)
+    listener.start()
+    return listener
 
 
 # --------------------------------------------------------------------------- #
@@ -420,48 +437,49 @@ def run_phase(
         TextColumn("[cyan]{task.description}"),
     ) as prog:
         task = prog.add_task(f"0:{seconds // 60:02d}:{seconds % 60:02d}", total=seconds)
-        paused = False
         pause_start: float | None = None
         total_paused_time = 0.0
         start_time = time.monotonic()
 
-        while not prog.finished:
+        while True:
             try:
-                cmd = timer_queue.get_nowait()
-                if cmd == "quit":
-                    raise QuitSession()
-                if cmd == "toggle_pause":
-                    if not paused:
-                        paused = True
-                        pause_start = time.monotonic()
-                    else:
-                        paused = False
-                        if pause_start is not None:
-                            total_paused_time += time.monotonic() - pause_start
-                            pause_start = None
-                if cmd == "extend":
-                    if abort_on_extend:
-                        return False
-                    if extend_sec > 0:
-                        seconds += extend_sec
-                        prog.update(task, total=seconds)
-                        snooze_min = extend_sec // 60
-                        print(f"\n⏱️  +{snooze_min} min added", flush=True)
+                # Wake immediately for keyboard commands, even while paused.
+                cmd = timer_queue.get(timeout=0.1)
             except queue.Empty:
-                pass
+                cmd = None
 
-            if not paused:
-                actual_elapsed = time.monotonic() - start_time - total_paused_time
-                if actual_elapsed >= 1.0:
-                    time.sleep(1)
-                    prog.update(task, advance=1)
-                    remaining = seconds - int(actual_elapsed)
-                    if remaining >= 0:
-                        prog.tasks[task].description = f"0:{remaining // 60:02d}:{remaining % 60:02d}"
+            now = time.monotonic()
+            if cmd == "quit":
+                raise QuitSession()
+            if cmd == "toggle_pause":
+                if pause_start is None:
+                    pause_start = now
                 else:
-                    time.sleep(0.1)
-            else:
-                time.sleep(0.1)
+                    total_paused_time += now - pause_start
+                    pause_start = None
+            if cmd == "extend":
+                if abort_on_extend:
+                    return False
+                if extend_sec > 0:
+                    seconds += extend_sec
+                    snooze_min = extend_sec // 60
+                    print(f"\n⏱️  +{snooze_min} min added", flush=True)
+
+            # Derive both the bar and countdown from the same active time.
+            effective_now = pause_start if pause_start is not None else now
+            elapsed = max(0.0, effective_now - start_time - total_paused_time)
+            remaining = max(0, math.ceil(seconds - elapsed))
+            description = f"0:{remaining // 60:02d}:{remaining % 60:02d}"
+            if pause_start is not None:
+                description += " [yellow](PAUSED)[/yellow]"
+            prog.update(
+                task,
+                total=seconds,
+                completed=min(seconds, elapsed),
+                description=description,
+            )
+            if pause_start is None and elapsed >= seconds:
+                break
 
     return True
 
@@ -717,7 +735,7 @@ def main() -> None:
     control_queue: queue.Queue = queue.Queue()
     timer_queue: queue.Queue = queue.Queue()
     stop_event = threading.Event()
-    start_key_listener([control_queue, timer_queue], stop_event)
+    key_listener = start_key_listener([control_queue, timer_queue], stop_event)
     snooze_hint = f", 'a' to add +{args.snooze} min work" if args.snooze > 0 else ""
     print(
         f"🎹  Press 's' to skip, 'p' to pause/unpause, 'i' to ignore song, 'q' to quit{snooze_hint}\n"
@@ -726,6 +744,7 @@ def main() -> None:
     # ---------- Cycles ----------
     def _cleanup():
         stop_event.set()
+        key_listener.join(timeout=0.5)
         if spotify_player:
             spotify_player.pause()
         pygame.mixer.music.stop()
